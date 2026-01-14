@@ -1,0 +1,12 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build blinky_pwm",
+			"type": "shell",
+			"command": "west build -b nrf52810dk_nrf52810",
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}
