@@ -190,7 +190,8 @@ void AD5940_ReadWriteNBytes(unsigned char *pSendBuffer,
         printk("SPI transceive failed: %d\n", ret);
     }
     
-    /* Debug: Print first few bytes of transaction */
+    /* SPI debug disabled - uncomment below to enable TX/RX logging */
+    #if 0
     if (length <= 8) {
         printk("TX:");
         for (int i = 0; i < length && i < 8; i++) {
@@ -202,6 +203,7 @@ void AD5940_ReadWriteNBytes(unsigned char *pSendBuffer,
         }
         printk("\n");
     }
+    #endif
 }
 
 /**

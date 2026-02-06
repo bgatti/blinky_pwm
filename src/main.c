@@ -154,23 +154,6 @@ int main(void)
 		ret = potentiostat_measure_single(0, &single_result);
 		if (ret == 0) {
 			printk("✓ Single measurement successful\n");
-			/* Send measurement data via BLE */
-			uint8_t data[12];
-			uint32_t current_bits;
-			memcpy(&current_bits, &single_result.current_ua, sizeof(float));
-			data[0] = (single_result.timestamp_ms >> 24) & 0xFF;
-			data[1] = (single_result.timestamp_ms >> 16) & 0xFF;
-			data[2] = (single_result.timestamp_ms >> 8) & 0xFF;
-			data[3] = single_result.timestamp_ms & 0xFF;
-			data[4] = (current_bits >> 24) & 0xFF;
-			data[5] = (current_bits >> 16) & 0xFF;
-			data[6] = (current_bits >> 8) & 0xFF;
-			data[7] = current_bits & 0xFF;
-			data[8] = (single_result.adc_code >> 24) & 0xFF;
-			data[9] = (single_result.adc_code >> 16) & 0xFF;
-			data[10] = (single_result.adc_code >> 8) & 0xFF;
-			data[11] = single_result.adc_code & 0xFF;
-			ble_service_send_data(data, 12);
 		}
 		
 		k_msleep(500);
@@ -192,11 +175,30 @@ int main(void)
 				}
 			}
 			float avg_current = sum / ret;
+			
+			/* Convert floats to integer parts for display */
+			int32_t avg_int = (int32_t)avg_current;
+			int32_t avg_frac = (int32_t)((avg_current - avg_int) * 1000);
+			if (avg_frac < 0) avg_frac = -avg_frac;
+			
+			int32_t min_int = (int32_t)min_current;
+			int32_t min_frac = (int32_t)((min_current - min_int) * 1000);
+			if (min_frac < 0) min_frac = -min_frac;
+			
+			int32_t max_int = (int32_t)max_current;
+			int32_t max_frac = (int32_t)((max_current - max_int) * 1000);
+			if (max_frac < 0) max_frac = -max_frac;
+			
+			float range = max_current - min_current;
+			int32_t range_int = (int32_t)range;
+			int32_t range_frac = (int32_t)((range - range_int) * 1000);
+			if (range_frac < 0) range_frac = -range_frac;
+			
 			printk("\nStatistics:\n");
-			printk("  Average: %.3f µA\n", avg_current);
-			printk("  Min: %.3f µA\n", min_current);
-			printk("  Max: %.3f µA\n", max_current);
-			printk("  Range: %.3f µA\n", max_current - min_current);
+			printk("  Average: %d.%03d µA\n", avg_int, avg_frac);
+			printk("  Min: %d.%03d µA\n", min_int, min_frac);
+			printk("  Max: %d.%03d µA\n", max_int, max_frac);
+			printk("  Range: %d.%03d µA\n", range_int, range_frac);
 		}
 		
 		k_msleep(500);

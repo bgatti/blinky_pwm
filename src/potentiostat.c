@@ -102,11 +102,17 @@ int potentiostat_init(void)
     
     AD5940_DSPCfgS(&dsp_cfg);
     
-    /* Enable LP mode */
-    AD5940_LPModeEnS(bTRUE);
+    /* Turn on ADC power and reference (SINC2NOTCH will be enabled during conversion) */
+    AD5940_AFECtrlS(AFECTRL_ADCPWR | AFECTRL_HPREFPWR, bTRUE);
+    
+    /* Configure interrupt for SINC2 data ready - use INTC1 like library examples */
+    AD5940_INTCCfg(AFEINTC_1, AFEINTSRC_SINC2RDY, bTRUE);
+    
+    /* Wait for references to settle (minimum 250us) */
+    AD5940_Delay10us(50);  /* 500us delay */
     
     printk("Potentiostat initialized:\n");
-    printk("  RTIA: %.0f ohms\n", current_rtia);
+    printk("  RTIA: %d ohms\n", (int)current_rtia);
     printk("  ADC PGA: 1.5x\n");
     printk("  Mode: LP Amperometry\n");
     
@@ -146,39 +152,41 @@ static void set_dac_voltage(int16_t voltage_mv)
  */
 static int read_adc_current(MeasurementResult_Type *result)
 {
-    uint32_t fifo_count;
     uint32_t adc_code;
+    int32_t timeout = 1000;  /* Timeout in units of 10us (10ms total) */
     
-    /* Trigger ADC conversion */
-    AD5940_AFECtrlS(AFECTRL_ADCPWR | AFECTRL_ADCCNV, bTRUE);
+    /* Clear any pending interrupt */
+    AD5940_INTCClrFlag(AFEINTSRC_SINC2RDY);
     
-    /* Wait for conversion (typical: 1-10 ms depending on filter) */
-    k_msleep(10);
+    /* Start ADC conversion with SINC2+Notch filter (matches library pattern) */
+    AD5940_AFECtrlS(AFECTRL_ADCCNV | AFECTRL_SINC2NOTCH, bTRUE);
     
-    /* Check if data is ready */
-    if (AD5940_INTCTestFlag(AFEINTC_0, AFEINTSRC_ADCRDY) == bFALSE) {
-        printk("  ADC not ready\n");
+    /* Wait for SINC2 data ready interrupt - check INTC1 like library examples */
+    while (timeout > 0) {
+        if (AD5940_INTCTestFlag(AFEINTC_1, AFEINTSRC_SINC2RDY) == bTRUE) {
+            break;
+        }
+        AD5940_Delay10us(1);  /* 10us delay */
+        timeout--;
+    }
+    
+    /* Stop conversion */
+    AD5940_AFECtrlS(AFECTRL_ADCCNV | AFECTRL_SINC2NOTCH, bFALSE);
+    
+    /* Check timeout */
+    if (timeout == 0) {
+        printk("  ADC timeout - no SINC2RDY\n");
         return -1;
     }
     
-    /* Clear interrupt flag */
-    AD5940_INTCClrFlag(AFEINTSRC_ADCRDY);
-    
-    /* Read FIFO data */
-    fifo_count = AD5940_FIFOGetCnt();
-    if (fifo_count == 0) {
-        printk("  FIFO empty\n");
-        return -1;
-    }
-    
-    /* Read ADC data from FIFO */
-    adc_code = AD5940_ReadReg(REG_AFE_SINC3DAT);
+    /* Read SINC2 filtered data using library function */
+    adc_code = AD5940_ReadAfeResult(AFERESULT_SINC2);
     
     /* Store raw ADC code */
     result->adc_code = adc_code;
     
     /* Convert ADC code to voltage
-     * ADC is 16-bit, referenced to 1.82V with PGA gain
+     * SINC2 output is 16-bit signed, centered at 0x8000
      * Voltage at ADC = (code - 32768) / 32768 * VREF / PGA_GAIN
      */
     float adc_voltage = ((int32_t)adc_code - 32768) / 32768.0f * VREF_1P82V / 1.5f;
@@ -211,14 +219,23 @@ int potentiostat_measure_single(int16_t voltage_mv, MeasurementResult_Type *resu
     set_dac_voltage(voltage_mv);
     result->voltage_v = voltage_mv / 1000.0f;
     
-    /* Allow settling time */
-    k_msleep(50);
+    /* Allow settling time for DAC and analog circuit (minimum 100us, use longer for accuracy) */
+    AD5940_Delay10us(500);  /* 5ms settling time */
     
     /* Read current */
     ret = read_adc_current(result);
     if (ret == 0) {
-        printk("  Voltage: %.3f V\n", result->voltage_v);
-        printk("  Current: %.3f µA\n", result->current_ua);
+        /* Convert float to integer parts for display */
+        int32_t voltage_int = (int32_t)result->voltage_v;
+        int32_t voltage_frac = (int32_t)((result->voltage_v - voltage_int) * 1000);
+        if (voltage_frac < 0) voltage_frac = -voltage_frac;
+        
+        int32_t current_int = (int32_t)result->current_ua;
+        int32_t current_frac = (int32_t)((result->current_ua - current_int) * 1000);
+        if (current_frac < 0) current_frac = -current_frac;
+        
+        printk("  Voltage: %d.%03d V\n", voltage_int, voltage_frac);
+        printk("  Current: %d.%03d µA\n", current_int, current_frac);
         printk("  ADC Code: 0x%08X\n", result->adc_code);
     }
     
@@ -249,8 +266,8 @@ int potentiostat_measure_continuous(int16_t voltage_mv,
     /* Set the voltage */
     set_dac_voltage(voltage_mv);
     
-    /* Allow settling time */
-    k_msleep(100);
+    /* Allow settling time for DAC and analog circuit */
+    AD5940_Delay10us(1000);  /* 10ms settling time */
     
     printk("\nCollecting samples...\n");
     printk("Sample | Time (ms) | Current (µA) | ADC Code\n");
@@ -261,10 +278,15 @@ int potentiostat_measure_continuous(int16_t voltage_mv,
         
         ret = read_adc_current(&results[i]);
         if (ret == 0) {
-            printk("%6u | %9u | %12.3f | 0x%08X\n", 
+            /* Convert float to integer parts for display */
+            int32_t current_int = (int32_t)results[i].current_ua;
+            int32_t current_frac = (int32_t)((results[i].current_ua - current_int) * 1000);
+            if (current_frac < 0) current_frac = -current_frac;
+            
+            printk("%6u | %9u | %7d.%03d | 0x%08X\n", 
                    i + 1,
                    results[i].timestamp_ms,
-                   results[i].current_ua,
+                   current_int, current_frac,
                    results[i].adc_code);
             success_count++;
         } else {
@@ -289,14 +311,11 @@ void potentiostat_shutdown(void)
 {
     printk("\nPotentiostat shutdown\n");
     
-    /* Disable LP mode */
-    AD5940_LPModeEnS(bFALSE);
+    /* Disable interrupt */
+    AD5940_INTCCfg(AFEINTC_1, AFEINTSRC_SINC2RDY, bFALSE);
     
-    /* Turn off DAC */
-    AD5940_AFECtrlS(AFECTRL_DACPWR, bFALSE);
-    
-    /* Turn off ADC */
-    AD5940_AFECtrlS(AFECTRL_ADCPWR, bFALSE);
+    /* Turn off ADC and references */
+    AD5940_AFECtrlS(AFECTRL_ADCPWR | AFECTRL_HPREFPWR, bFALSE);
     
     /* Put AD5940 to sleep */
     AD5940_EnterSleepS();
