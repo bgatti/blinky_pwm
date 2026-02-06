@@ -20,10 +20,6 @@
 		led1 = &led1;
 		led2 = &led2;
 	};
-
-	zephyr,user {
-		cs_pin-gpios = <&gpio0 18 GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &spi0_default {
@@ -46,6 +42,12 @@
 &spi0 {
 	compatible = "nordic,nrf-spim";
 	status = "okay";
+	cs-gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
 	
+	ad5940@0 {
+		compatible = "spi-device";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+	};
 };
 

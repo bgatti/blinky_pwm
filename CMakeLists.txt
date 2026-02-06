@@ -11,6 +11,7 @@ target_sources(app PRIVATE
     src/ble_service.c
     src/spi_diagnostic.c
     src/spi_scope_test.c
+    src/potentiostat.c
     ad5940lib/ad5940.c
 )
 

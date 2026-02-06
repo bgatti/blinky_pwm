@@ -19,6 +19,7 @@
 #include "ble_service.h"
 #include "spi_diagnostic.h"
 #include "spi_scope_test.h"
+#include "potentiostat.h"
 
 /* LED definitions from devicetree */
 static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
@@ -35,9 +36,9 @@ int main(void)
 
 	printk("\n========================================\n");
 	printk("Zephyr with AD5940 on SPI0\n");
-	printk("Firmware Version: 3.1.0 (2026-01-13)\n");
+	printk("Firmware Version: 4.0.0 (2026-01-13)\n");
 	printk("Build: %s %s\n", __DATE__, __TIME__);
-	printk("TEST: CS toggle + Mode 0/3 comparison\n");
+	printk("MAJOR: Hardware CS control via DTS\n");
 	printk("========================================\n\n");
 	
 	/* Initialize BLE service */
@@ -48,8 +49,8 @@ int main(void)
 		printk("BLE service initialized successfully\n");
 	}
 
-	/* Initialize AD5940 properly using library */
-	printk("\n=== CS Toggle Test ===\n");
+	/* Initialize AD5940 with hardware CS */
+	printk("\n=== AD5940 Initialization (Hardware CS) ===\n");
 	
 	ret = AD5940_PlatformInit();
 	if (ret != 0) {
@@ -57,57 +58,20 @@ int main(void)
 		return 0;
 	}
 	
-	extern struct spi_config spi_cfg;
-	
-	/* Toggle CS 5 times to verify it works */
-	printk("Toggling CS pin 5 times (watch with scope/LED):\n");
-	for (int i = 0; i < 5; i++) {
-		printk("  CS LOW...");
-		AD5940_CsClr();
-		k_msleep(500);
-		printk(" CS HIGH\n");
-		AD5940_CsSet();
-		k_msleep(500);
-	}
-	printk("CS toggle complete.\n\n");
-	
-	/* Try Mode 0 (CPOL=0 CPHA=0) - standard for many SPI chips */
-	printk("=== Testing Mode 0 ===\n");
-	spi_cfg.operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB;
-	
-	uint32_t chip_id = AD5940_ReadReg(REG_AFECON_CHIPID);
-	printk("Mode 0 ChipID: 0x%04X\n", chip_id & 0xFFFF);
-	
-	if ((chip_id & 0xFFFF) == 0x5502 || (chip_id & 0xFFFF) == 0x5501) {
-		printk("*** SUCCESS with Mode 0! ***\n\n");
-		goto init_complete;
-	}
-	
-	/* Try Mode 3 (CPOL=1 CPHA=1) */
-	printk("\n=== Testing Mode 3 ===\n");
-	spi_cfg.operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB | 
-	                    SPI_MODE_CPOL | SPI_MODE_CPHA;
-	
-	chip_id = AD5940_ReadReg(REG_AFECON_CHIPID);
-	printk("Mode 3 ChipID: 0x%04X\n", chip_id & 0xFFFF);
-	
-	if ((chip_id & 0xFFFF) == 0x5502 || (chip_id & 0xFFFF) == 0x5501) {
-		printk("*** SUCCESS with Mode 3! ***\n\n");
-		goto init_complete;
-	}
-	
-	printk("\n*** ERROR: Neither mode worked ***\n");
-	printk("Mode 0: 0x%04X, Mode 3: 0x%04X\n", chip_id & 0xFFFF, chip_id & 0xFFFF);
-	printk("Expected: 0x5502 or 0x5501\n\n");
-	return 0;
-	
-init_complete:
+	printk("\nCalling AD5940_Initialize()...\n");
 	AD5940_Initialize();
-	printk("AD5940 initialized\n\n");
+	printk("Initialization complete\n\n");
 	
-	printk("Reading registers:\n");
-	chip_id = AD5940_ReadReg(REG_AFECON_CHIPID);
-	printk("  CHIPID: 0x%08X\n", chip_id);
+	printk("Reading AD5940 registers:\n");
+	uint32_t chip_id = AD5940_ReadReg(REG_AFECON_CHIPID);
+	printk("  CHIPID: 0x%08X ", chip_id);
+	if ((chip_id & 0xFFFF) == 0x5502) {
+		printk("*** AD5940 DETECTED! ***\n");
+	} else if ((chip_id & 0xFFFF) == 0x5501) {
+		printk("*** AD5940 S2 DETECTED! ***\n");
+	} else {
+		printk("(unexpected: 0x%04X)\n", chip_id & 0xFFFF);
+	}
 	
 	uint32_t adi_id = AD5940_ReadReg(REG_AFECON_ADIID);
 	printk("  ADIID (0x0400): 0x%08X (expect 0x4144 'AD')\n", adi_id);
@@ -116,6 +80,14 @@ init_complete:
 	printk("  CLKCON0 (0x0408): 0x%08X\n", clkcon);
 	
 	printk("\n=== AD5940 Ready for Operation ===\n\n");
+
+	/* Initialize potentiostat */
+	ret = potentiostat_init();
+	if (ret != 0) {
+		printk("Potentiostat initialization failed: %d\n", ret);
+		return 0;
+	}
+	printk("\n");
 
 	/* Check if all LEDs are ready */
 	for (i = 0; i < 3; i++) {
@@ -142,7 +114,11 @@ init_complete:
 		}
 	}
 
-	/* Blink all LEDs and report AD5940 data over BLE */
+	/* Blink all LEDs and perform potentiostat measurements */
+	MeasurementResult_Type single_result;
+	MeasurementResult_Type continuous_results[5];
+	int measurement_cycle = 0;
+	
 	while (1) {
 		/* Turn on all LEDs */
 		for (i = 0; i < 3; i++) {
@@ -150,14 +126,18 @@ init_complete:
 				gpio_pin_set_dt(&leds[i], 1);
 			}
 		}
+		printk("\n========================================\n");
+		printk("Measurement Cycle %d\n", measurement_cycle++);
+		printk("========================================\n");
 		printk("LEDs on\n");
 		
-		/* Wake up AD5940 if it was sleeping, then read chip ID */
+		/* Wake up AD5940 if it was sleeping */
 		uint32_t wakeup_result = AD5940_WakeUp(10);
 		if (wakeup_result != 0) {
 			printk("AD5940 wake-up failed or wasn't needed: %d\n", wakeup_result);
 		}
 		
+		/* Verify chip ID */
 		uint32_t chip_id = AD5940_ReadReg(REG_AFECON_CHIPID);
 		printk("Reading AD5940 Chip ID: 0x%08X", chip_id);
 		if ((chip_id & 0xFFFF) == 0x5502) {
@@ -167,6 +147,58 @@ init_complete:
 		}
 		ble_service_send_chip_data(chip_id);
 		
+		/* Perform potentiostat measurements */
+		printk("\n=== Potentiostat Measurements ===\n");
+		
+		/* Single measurement at 0V */
+		ret = potentiostat_measure_single(0, &single_result);
+		if (ret == 0) {
+			printk("✓ Single measurement successful\n");
+			/* Send measurement data via BLE */
+			uint8_t data[12];
+			uint32_t current_bits;
+			memcpy(&current_bits, &single_result.current_ua, sizeof(float));
+			data[0] = (single_result.timestamp_ms >> 24) & 0xFF;
+			data[1] = (single_result.timestamp_ms >> 16) & 0xFF;
+			data[2] = (single_result.timestamp_ms >> 8) & 0xFF;
+			data[3] = single_result.timestamp_ms & 0xFF;
+			data[4] = (current_bits >> 24) & 0xFF;
+			data[5] = (current_bits >> 16) & 0xFF;
+			data[6] = (current_bits >> 8) & 0xFF;
+			data[7] = current_bits & 0xFF;
+			data[8] = (single_result.adc_code >> 24) & 0xFF;
+			data[9] = (single_result.adc_code >> 16) & 0xFF;
+			data[10] = (single_result.adc_code >> 8) & 0xFF;
+			data[11] = single_result.adc_code & 0xFF;
+			ble_service_send_data(data, 12);
+		}
+		
+		k_msleep(500);
+		
+		/* Continuous measurements at +200mV */
+		ret = potentiostat_measure_continuous(200, 5, 200, continuous_results);
+		if (ret > 0) {
+			printk("✓ Continuous measurements: %d samples\n", ret);
+			/* Calculate and print statistics */
+			float sum = 0, min_current = continuous_results[0].current_ua;
+			float max_current = continuous_results[0].current_ua;
+			for (i = 0; i < ret; i++) {
+				sum += continuous_results[i].current_ua;
+				if (continuous_results[i].current_ua < min_current) {
+					min_current = continuous_results[i].current_ua;
+				}
+				if (continuous_results[i].current_ua > max_current) {
+					max_current = continuous_results[i].current_ua;
+				}
+			}
+			float avg_current = sum / ret;
+			printk("\nStatistics:\n");
+			printk("  Average: %.3f µA\n", avg_current);
+			printk("  Min: %.3f µA\n", min_current);
+			printk("  Max: %.3f µA\n", max_current);
+			printk("  Range: %.3f µA\n", max_current - min_current);
+		}
+		
 		k_msleep(500);
 
 		/* Turn off all LEDs */
@@ -175,8 +207,8 @@ init_complete:
 				gpio_pin_set_dt(&leds[i], 0);
 			}
 		}
-		printk("LEDs off\n");
-		k_msleep(500);
+		printk("\nLEDs off - waiting 5 seconds...\n");
+		k_msleep(5000);
 	}
 
 	return 0;

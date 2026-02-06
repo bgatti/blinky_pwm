@@ -21,13 +21,8 @@
 const struct device *spi_dev = DEVICE_DT_GET(SPI_NODE);
 struct spi_config spi_cfg;
 
-/* nRF52810 GPIO pins for AD5940 */
-/* CS: P0.18 (manual control), RESET: tied HIGH (no GPIO needed) */
-static struct gpio_dt_spec cs_gpio = {
-    .port = DEVICE_DT_GET(DT_NODELABEL(gpio0)),
-    .pin = 18,
-    .dt_flags = GPIO_ACTIVE_HIGH  /* Use HIGH flag for explicit control */
-};
+/* CS GPIO from devicetree - for manual control with proper timing */
+static struct gpio_dt_spec cs_gpio = GPIO_DT_SPEC_GET_BY_IDX(DT_NODELABEL(spi0), cs_gpios, 0);
 
 /* Forward declarations */
 void AD5940_CsClr(void);
@@ -47,13 +42,13 @@ int AD5940_PlatformInit(void)
     printk("SPI0 Device: %s\n", spi_dev->name);
     printk("  Status: %s\n", device_is_ready(spi_dev) ? "READY" : "NOT READY");
     
-    printk("GPIO0 Device: %s\n", cs_gpio.port->name);
-    printk("  Status: %s\n", device_is_ready(cs_gpio.port) ? "READY" : "NOT READY");
+//    printk("GPIO0 Device: %s\n", cs_gpio.port->name);
+//    printk("  Status: %s\n", device_is_ready(cs_gpio.port) ? "READY" : "NOT READY");
     
     printk("CS Pin Configuration:\n");
     printk("  GPIO Port: gpio0\n");
-    printk("  Pin Number: %d (P0.%d)\n", cs_gpio.pin, cs_gpio.pin);
-    printk("  Flags: GPIO_ACTIVE_HIGH (0x%x)\n", cs_gpio.dt_flags);
+//    printk("  Pin Number: %d (P0.%d)\n", cs_gpio.pin, cs_gpio.pin);
+//    printk("  Flags: GPIO_ACTIVE_HIGH (0x%x)\n", cs_gpio.dt_flags);
 
     /* Check if SPI device is ready */
     if (!device_is_ready(spi_dev)) {
@@ -61,11 +56,14 @@ int AD5940_PlatformInit(void)
         return -1;
     }
 
-    /* Configure SPI - AD5940 standard protocol */
+    /* Configure SPI - Manual CS control for AD5940 timing requirements */
     spi_cfg.frequency = 1000000; /* 1 MHz - standard speed */
-    spi_cfg.operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB; /* Mode 0: CPOL=0, CPHA=0 */
+    /* AD5940 uses SPI Mode 0: CPOL=0 (idle low), CPHA=0 (sample on leading edge) */
+    spi_cfg.operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB;
     spi_cfg.slave = 0;
-    /* Leave spi_cfg.cs uninitialized - will use manual GPIO CS control */
+    /* No hardware CS control - library handles CS timing */
+    spi_cfg.cs.gpio.port = NULL;
+    spi_cfg.cs.delay = 0;
     
     printk("SPI Configuration:\n");
     printk("  Frequency: %d Hz\n", spi_cfg.frequency);
@@ -75,7 +73,7 @@ int AD5940_PlatformInit(void)
            (spi_cfg.operation & SPI_MODE_CPHA) ? 1 : 0,
            ((spi_cfg.operation & SPI_MODE_CPOL) ? 2 : 0) + ((spi_cfg.operation & SPI_MODE_CPHA) ? 1 : 0));
     printk("  Word Size: %d bits\n", SPI_WORD_SIZE_GET(spi_cfg.operation));
-    printk("  CS Control: Manual GPIO (P0.%d)\n", cs_gpio.pin);
+    printk("  CS Control: Manual GPIO with delays for AD5940 timing\n");
     
     /* Extract actual pin assignments from devicetree */
     printk("\nACTUAL SPI Pin Configuration from DTS:\n");
@@ -91,41 +89,22 @@ int AD5940_PlatformInit(void)
     printk("  SCK   (P0.16) -> AD5940 SCLK\n");
     printk("  MOSI  (P0.14) -> AD5940 MOSI\n");
     printk("  MISO  (P0.15) -> AD5940 MISO\n");
-    printk("  CS    (P0.%d) -> AD5940 CS (manual GPIO)\n", cs_gpio.pin);
+//    printk("  CS    (P0.%d) -> AD5940 CS (manual GPIO)\n", cs_gpio.pin);
     printk("\nDEBUG: Testing SPI config per Zephyr FRAM example\n");
 
-    /* Check if CS GPIO device is ready */
+    /* Initialize CS GPIO */
     if (!device_is_ready(cs_gpio.port)) {
         printk("ERROR: CS GPIO device not ready\n");
         return -1;
     }
-
-    /* Configure CS as output, start HIGH (inactive) */
-    ret = gpio_pin_configure_dt(&cs_gpio, GPIO_OUTPUT_HIGH);
+    
+    ret = gpio_pin_configure_dt(&cs_gpio, GPIO_OUTPUT_INACTIVE);
     if (ret < 0) {
         printk("ERROR: Failed to configure CS GPIO (ret=%d)\n", ret);
         return ret;
     }
     
-    /* Force CS HIGH explicitly */
-    ret = gpio_pin_set_dt(&cs_gpio, 1);
-    if (ret < 0) {
-        printk("ERROR: Failed to set CS HIGH (ret=%d)\n", ret);
-        return ret;
-    }
-    
-    /* Wait a bit then verify */
-    k_usleep(100);
-    
-    
-    /* Verify CS state */
-    int cs_state = gpio_pin_get_dt(&cs_gpio);
-    printk("CS GPIO initialized:\n");
-    printk("  CS pin physical state: %s\n", cs_state ? "HIGH" : "LOW");
-    printk("  Expected: HIGH (inactive)\n");
-    if (!cs_state) {
-        printk("  *** ERROR: CS stuck LOW! Check hardware! ***\n");
-    }
+    printk("CS GPIO initialized: P0.%d (manual control with delays)\n", cs_gpio.pin);
     printk("Note: RESET pin is tied HIGH (hardware)\n");
 
     printk("=== AD5940 Platform Initialized Successfully ===\n\n");
@@ -134,22 +113,23 @@ int AD5940_PlatformInit(void)
 
 /**
  * @brief Clear (assert) chip select signal
- * CS active LOW: gpio_pin_set_dt(&cs_gpio, 0) drives pin LOW
+ * @note CS is active-low, so setting to 1 asserts it (DT flag handles polarity)
  */
 void AD5940_CsClr(void)
 {
-    int ret = gpio_pin_set_dt(&cs_gpio, 0);  /* 0 = LOW = CS active */
-    if (ret != 0) printk("CS_CLR_ERR ");
+    gpio_pin_set_dt(&cs_gpio, 1); /* Assert CS (active) */
 }
 
 /**
- * @brief Set (deassert) chip select signal  
- * CS inactive HIGH: gpio_pin_set_dt(&cs_gpio, 1) drives pin HIGH
+ * @brief Set (deassert) chip select signal
+ * @note CS is active-low, so setting to 0 deasserts it (DT flag handles polarity)
+ *       AD5940 requires minimum 100ns CS high time between transactions
  */
 void AD5940_CsSet(void)
 {
-    int ret = gpio_pin_set_dt(&cs_gpio, 1);  /* 1 = HIGH = CS inactive */
-    if (ret != 0) printk("CS_SET_ERR ");
+    gpio_pin_set_dt(&cs_gpio, 0); /* Deassert CS (inactive) */
+    /* Add delay to meet AD5940 timing: min 100ns CS high between transactions */
+    k_busy_wait(1); /* 1us delay to ensure >100ns CS high time */
 }
 
 /**
@@ -204,18 +184,11 @@ void AD5940_ReadWriteNBytes(unsigned char *pSendBuffer,
         .count = 1
     };
 
-    /* Assert CS before transaction */
-    AD5940_CsClr();
-    AD5940_Delay10us(10); /* Increased delay for AD5940 wakeup (100µs) */
-
+    /* CS is controlled by AD5940 library via CsClr/CsSet functions */
     int ret = spi_transceive(spi_dev, &spi_cfg, &tx, &rx);
     if (ret < 0) {
         printk("SPI transceive failed: %d\n", ret);
     }
-
-    AD5940_Delay10us(10); /* Increased delay before CS release (100µs) */
-    /* Release CS after transaction */
-    AD5940_CsSet();
     
     /* Debug: Print first few bytes of transaction */
     if (length <= 8) {
